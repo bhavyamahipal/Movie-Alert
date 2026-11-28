@@ -1,9 +1,9 @@
+
 {
   "detector": "venue_date",
   "movie": "Avengers: Doomsday",
-  "requested_date": "20261217",
-  "venue_code": "RAKK",
-  "venue_label": "Rakki Cinemas: OMR, Kelambakkam",
-  "url_template": "https://in.bookmyshow.com/movies/chennai/avengers-doomsday/buytickets/ET00526287/{date}",
-  "min_references": 10
+  "requested_date": "20261225",
+  "venue_code": "ALUC",
+  "venue_label": "ALLU Cinemas: Kokapet",
+  "url_template": "https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/buytickets/ET00526287/{date}"
 }
