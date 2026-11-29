@@ -1,9 +1,10 @@
-
 {
   "detector": "venue_date",
   "movie": "Avengers: Doomsday",
   "requested_date": "20261225",
   "venue_code": "ALUC",
-  "venue_label": "ALLU Cinemas: Kokapet",
-  "url_template": "https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/buytickets/ET00526287/{date}"
+  "venue_label": "ALLU Cinemas: Kokapet (any screen)",
+  "url_templates": [
+    "https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/buytickets/ET00439706/{date}?etCodes=*&language=English&refEventCode=ET00439706"
+  ]
 }
