@@ -28,6 +28,16 @@ import requests
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("CONFIG_PATH", ROOT / "config.json"))
 STATE_PATH = Path(os.environ.get("STATE_PATH", ROOT / "state.json"))
+LOCAL_SETTINGS_PATH = Path(os.environ.get("LOCAL_SETTINGS_PATH", ROOT / "local_settings.json"))
+
+# Laptop/cloud hand-off: the laptop writes "<unix time> <0|1>" to the repo
+# variable LAPTOP_HEARTBEAT after every successful check. The cloud run skips
+# (and spends no ScraperAPI credits) while that heartbeat is fresh.
+HEARTBEAT_VAR = "LAPTOP_HEARTBEAT"
+# The cloud is woken every minute but only does a real (paid) check once nobody
+# - laptop or cloud - has checked for this long. Woken every 1 min + 8 min gap
+# means a check always happens within ~9 min of the previous one.
+CHECK_GAP_SECONDS = int(os.environ.get("CHECK_GAP_SECONDS", 8 * 60))
 
 # Look like a real Chrome on Windows -- BMS rejects obvious bots.
 DEFAULT_HEADERS = {
@@ -65,6 +75,10 @@ def save_json(path, data):
 
 def load_config():
     cfg = load_json(CONFIG_PATH, default={}) or {}
+
+    # Laptop-only secrets (Telegram + GitHub heartbeat token). Never commit this file.
+    local = load_json(LOCAL_SETTINGS_PATH, default={}) or {}
+    cfg.update(local)
 
     # Environment variables override the file (used by GitHub Actions secrets).
     env_map = {
@@ -298,8 +312,8 @@ def build_open_message(cfg, page_text):
     return "\n".join(lines)
 
 
-def main():
-    cfg = load_config()
+def check_once(cfg):
+    """One check. Returns True/False for availability, or None if every fetch failed."""
     state = load_json(STATE_PATH, default={"available": False}) or {"available": False}
 
     target_desc = cfg.get("theatre") or cfg.get("requested_date", "target")
@@ -307,11 +321,12 @@ def main():
 
     available = False
     fetched_any = False
+    page = ""
     for url in cfg["target_urls"]:
         try:
             page = fetch(cfg, url)
         except requests.RequestException as exc:
-            # Transient network/blocking errors shouldn't crash the workflow.
+            # Transient network/blocking errors shouldn't crash the run.
             print(f"[{label}] fetch failed for {url}: {exc}")
             continue
         fetched_any = True
@@ -324,7 +339,7 @@ def main():
 
     if not fetched_any:
         print(f"[{label}] every fetch failed; leaving state unchanged")
-        return 0
+        return None
 
     print(f"[{label}] available={available} (was {state.get('available')})")
 
@@ -333,7 +348,7 @@ def main():
             msg = build_open_message(cfg, page)
         else:
             msg = (
-                f"🎬 Booking is OPEN!\n\n"
+                f"Booking is OPEN\n\n"
                 f"{cfg.get('movie', 'Movie')}\n"
                 f"Theatre: {cfg['theatre']}\n\n"
                 f"Book here: {cfg['target_url']}"
@@ -347,7 +362,104 @@ def main():
         state["checked_at"] = int(time.time())
         save_json(STATE_PATH, state)
 
-    return 0
+    return available
+
+
+def cloud_should_skip():
+    """
+    In GitHub Actions: skip unless nobody has checked for CHECK_GAP_SECONDS.
+    "Last check" = the newer of the laptop's heartbeat and the cloud's own last check.
+    """
+    now = int(time.time())
+    laptop_ts, laptop_found_open = 0, False
+    raw = (os.environ.get(HEARTBEAT_VAR) or "").strip()
+    if raw:
+        try:
+            parts = raw.split()
+            laptop_ts = int(parts[0])
+            laptop_found_open = len(parts) > 1 and parts[1] == "1"
+        except (ValueError, IndexError):
+            print(f"Unreadable heartbeat {raw!r}; ignoring it.")
+
+    if laptop_found_open:
+        print("Laptop already found booking open and alerted; cloud skips.")
+        return True
+
+    state = load_json(STATE_PATH, default={}) or {}
+    cloud_ts = int(state.get("cloud_checked_at", 0) or 0)
+
+    last = max(laptop_ts, cloud_ts)
+    age = now - last
+    who = "laptop" if laptop_ts >= cloud_ts else "cloud"
+    if last and age < CHECK_GAP_SECONDS:
+        print(f"Last check by {who} {age}s ago (< {CHECK_GAP_SECONDS}s); skipping, 0 credits used.")
+        return True
+    print(f"Last check by {who} {age}s ago; laptop looks off, cloud checks now.")
+    return False
+
+
+def send_heartbeat(cfg, available):
+    """Laptop only: write '<unix time> <0|1>' to the repo variable LAPTOP_HEARTBEAT."""
+    token = cfg.get("github_token")
+    repo = cfg.get("github_repo")  # "username/repo"
+    if not token or not repo:
+        print("Heartbeat skipped: github_token / github_repo not set in local_settings.json")
+        return
+    value = f"{int(time.time())} {1 if available else 0}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    base = f"https://api.github.com/repos/{repo}/actions/variables"
+    body = {"name": HEARTBEAT_VAR, "value": value}
+    try:
+        r = requests.patch(f"{base}/{HEARTBEAT_VAR}", headers=headers, json=body, timeout=30)
+        if r.status_code == 404:  # first run: variable doesn't exist yet
+            r = requests.post(base, headers=headers, json=body, timeout=30)
+        if r.status_code >= 300:
+            print(f"Heartbeat failed: HTTP {r.status_code} {r.text[:200]}")
+        else:
+            print(f"Heartbeat sent: {value}")
+    except requests.RequestException as exc:
+        print(f"Heartbeat failed: {exc}")
+
+
+def main():
+    in_cloud = os.environ.get("GITHUB_ACTIONS") == "true"
+
+    if in_cloud:
+        if cloud_should_skip():
+            return 0
+        result = check_once(load_config())
+        if result is not None:  # record successful cloud checks for the gap timer
+            state = load_json(STATE_PATH, default={"available": False}) or {"available": False}
+            state["cloud_checked_at"] = int(time.time())
+            save_json(STATE_PATH, state)
+        return 0
+
+    # Laptop mode. "--loop" keeps checking every N seconds (default 180).
+    loop = "--loop" in sys.argv
+    interval = int(os.environ.get("CHECK_EVERY_SECONDS", 180))
+    if loop:
+        # Started hidden at login (pythonw), so write output to a log file instead.
+        log = open(ROOT / "local_log.txt", "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = log
+    while True:
+        print(time.strftime("--- %d %b %H:%M:%S ---"))
+        try:
+            cfg = load_config()  # re-read each time so config edits apply live
+            result = check_once(cfg)
+            if result is not None:  # only report "alive" if BookMyShow answered
+                send_heartbeat(cfg, result)
+        except SystemExit:
+            raise
+        except Exception as exc:  # never let one bad run kill the loop
+            print(f"Run error: {exc!r}")
+        sys.stdout.flush()
+        if not loop:
+            return 0
+        time.sleep(interval)
 
 
 if __name__ == "__main__":
