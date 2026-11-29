@@ -259,6 +259,45 @@ def is_available_generic(page_text, cfg):
     return has_open and not only_closed
 
 
+def build_open_message(cfg, page_text):
+    """Telegram text for a date/venue opening, with the date, time and links."""
+    import datetime as dt
+
+    rd = cfg["requested_date"]
+    day = dt.date(int(rd[0:4]), int(rd[4:6]), int(rd[6:8]))
+    pretty = day.strftime("%a, %d %b %Y")  # e.g. Fri, 25 Dec 2026
+
+    ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+    seen = ist.strftime("%I:%M %p IST, %d %b")
+
+    venue = cfg.get("venue_label") or cfg.get("venue_code") or ""
+
+    # Direct link to the theatre's own page for that date, if the page has one.
+    venue_link = ""
+    codes = cfg.get("venue_codes") or ([cfg["venue_code"]] if cfg.get("venue_code") else [])
+    for code in codes:
+        m = re.search(r'/cinemas/[^"\'\s<>]*?/{}/{}'.format(re.escape(code), rd), page_text or "")
+        if m:
+            venue_link = "https://in.bookmyshow.com" + m.group(0)
+            break
+
+    lines = [
+        "Booking OPEN",
+        f"Movie: {cfg.get('movie', 'Movie')}",
+    ]
+    if venue:
+        lines.append(f"Theatre: {venue}")
+    lines.append(f"Date: {pretty}")
+    lines.append(f"Spotted: {seen}")
+    if cfg.get("note"):
+        lines += ["", cfg["note"]]
+    lines.append("")
+    if venue_link:
+        lines.append(f"Theatre page: {venue_link}")
+    lines.append(f"All shows: {cfg['target_url']}")
+    return "\n".join(lines)
+
+
 def main():
     cfg = load_config()
     state = load_json(STATE_PATH, default={"available": False}) or {"available": False}
@@ -291,17 +330,7 @@ def main():
 
     if available and not state.get("available"):
         if cfg.get("detector") in ("bms_date", "venue_date"):
-            rd = cfg["requested_date"]
-            pretty = f"{rd[6:8]}-{rd[4:6]}-{rd[0:4]}"
-            venue = cfg.get("venue_label") or cfg.get("venue_code") or ""
-            venue_line = f"Theatre: {venue}\n" if venue else ""
-            msg = (
-                f"🎬 Booking just OPENED!\n\n"
-                f"{cfg.get('movie', 'Movie')}\n"
-                f"{venue_line}"
-                f"Date: {pretty}\n\n"
-                f"Book here: {cfg['target_url']}"
-            )
+            msg = build_open_message(cfg, page)
         else:
             msg = (
                 f"🎬 Booking is OPEN!\n\n"
