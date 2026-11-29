@@ -88,6 +88,15 @@ def load_config():
     if cfg.get("url_template") and cfg.get("requested_date"):
         cfg["target_url"] = cfg["url_template"].format(date=cfg["requested_date"])
 
+    # Multiple pages (e.g. one per language/format). Open if ANY page shows it.
+    if cfg.get("url_templates") and cfg.get("requested_date"):
+        cfg["target_urls"] = [
+            t.format(date=cfg["requested_date"]) for t in cfg["url_templates"]
+        ]
+        cfg["target_url"] = cfg["target_urls"][0]
+    else:
+        cfg["target_urls"] = [cfg["target_url"]] if cfg.get("target_url") else []
+
     required = ["target_url", "telegram_bot_token", "telegram_chat_id"]
     detector = cfg.get("detector")
     if detector in ("bms_date", "venue_date"):
@@ -112,7 +121,7 @@ def send_telegram(token, chat_id, text):
     resp.raise_for_status()
 
 
-def fetch(cfg):
+def fetch(cfg, url=None):
     """
     Fetch the target URL from an India egress when configured.
 
@@ -133,7 +142,7 @@ def fetch(cfg):
     scraper_key = os.environ.get("SCRAPERAPI_KEY")
     if scraper_key:
         api_url = "https://api.scraperapi.com/?" + urllib.parse.urlencode(
-            {"api_key": scraper_key, "country_code": "in", "url": cfg["target_url"]}
+            {"api_key": scraper_key, "country_code": "in", "url": url or cfg["target_url"]}
         )
         resp = requests.get(api_url, timeout=90)
         resp.raise_for_status()
@@ -152,7 +161,7 @@ def fetch(cfg):
         pass
 
     resp = session.get(
-        cfg["target_url"],
+        url or cfg["target_url"],
         timeout=30,
         proxies=proxies,
         headers={"Referer": "https://in.bookmyshow.com/explore/movies-chennai"},
@@ -257,14 +266,27 @@ def main():
     target_desc = cfg.get("theatre") or cfg.get("requested_date", "target")
     label = f"{cfg.get('movie', 'movie')} @ {target_desc}"
 
-    try:
-        page = fetch(cfg)
-    except requests.RequestException as exc:
-        # Transient network/blocking errors shouldn't crash the workflow.
-        print(f"[{label}] fetch failed: {exc}")
+    available = False
+    fetched_any = False
+    for url in cfg["target_urls"]:
+        try:
+            page = fetch(cfg, url)
+        except requests.RequestException as exc:
+            # Transient network/blocking errors shouldn't crash the workflow.
+            print(f"[{label}] fetch failed for {url}: {exc}")
+            continue
+        fetched_any = True
+        hit = is_available(page, cfg)
+        print(f"[{label}] {url} -> {hit} ({len(page)} bytes)")
+        if hit:
+            available = True
+            cfg["target_url"] = url  # link the alert to the page that matched
+            break  # stop early to save ScraperAPI credits
+
+    if not fetched_any:
+        print(f"[{label}] every fetch failed; leaving state unchanged")
         return 0
 
-    available = is_available(page, cfg)
     print(f"[{label}] available={available} (was {state.get('available')})")
 
     if available and not state.get("available"):
