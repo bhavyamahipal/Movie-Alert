@@ -1,10 +1,11 @@
 {
   "detector": "venue_date",
   "movie": "Avengers: Doomsday",
-  "requested_date": "20261222",
+  "requested_date": "20261225",
   "venue_code": "ALUC",
-  "venue_label": "ALLU Cinemas: Kokapet (any screen)",
+  "venue_label": "ALLU Cinemas: Kokapet",
   "url_templates": [
     "https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/buytickets/ET00439706/{date}?etCodes=*&language=English&refEventCode=ET00439706"
-  ]
+  ],
+  "note": "Book: Allu Cinemas, Dolby Cinema, 5 PM show, English, Avengers: Doomsday\nSeats: rows G, H, seats 12-20. Any of these 16 seats."
 }
