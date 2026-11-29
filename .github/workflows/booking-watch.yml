@@ -1,12 +1,7 @@
 name: booking-watch
 
 on:
-  # schedule:
-  #   # Every ~10 min, offset off :00/:10 etc. GitHub delays/drops scheduled
-  #   # runs during high load (worst at the top of the hour), so the odd minutes
-  #   # get served more reliably. Runs are still best-effort, not guaranteed.
-  #   - cron: "4,14,24,34,44,54 * * * *"
-  workflow_dispatch: {}   # lets you trigger a manual run from the Actions tab
+  workflow_dispatch: {}   # triggered EVERY 1 MIN by cron-job.org (most runs skip instantly)
 
 # Allow the workflow to commit the updated state file back to the repo.
 permissions:
@@ -33,10 +28,10 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # Route through an India egress so BookMyShow doesn't 403 the
-          # US-based GitHub runner. Set SCRAPERAPI_KEY (or PROXY_URL) as a secret.
           SCRAPERAPI_KEY: ${{ secrets.SCRAPERAPI_KEY }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
+          # Written by the laptop. Runs skip (0 credits) unless nobody checked for 8 min.
+          LAPTOP_HEARTBEAT: ${{ vars.LAPTOP_HEARTBEAT }}
         run: python poller.py
 
       - name: Persist state
