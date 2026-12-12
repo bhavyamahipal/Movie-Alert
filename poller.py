@@ -1,26 +1,33 @@
 #!/usr/bin/env python3
 """
-Ticket-booking watcher.
+Movie-Alert: ranked multi-theatre watcher for BookMyShow.
 
-Polls a URL (a BookMyShow / District showtimes page, or an internal API
-request you grabbed from your browser's DevTools) and sends a Telegram
-message the moment a given theatre appears with booking open.
+Checks ONE BookMyShow showtimes page (English, all formats) for a date and
+looks for specific screens at specific theatres, in a ranked order. When a
+theatre gets bookable shows (not sold out, after the earliest allowed time)
+it sends ONE Telegram message for that theatre and rings your phone through
+a Telegram voice call (CallMeBot, free).
 
-State is tracked in state.json so you get alerted on the *transition*
-to "available" instead of on every run.
+BookMyShow embeds all showtimes as JSON in the page (window.__INITIAL_STATE__):
+  venue-card -> showtimesSections[] -> showtimes[] -> additionalData
+     showDateCode "20261225", showTimeCode "1930", showTime "07:30 PM",
+     availStatus "3" available / "2" filling fast / "1" almost full / "0" sold out
+     screenAttr / attributes e.g. "DOLBY CINEMA", "PCX HDR by BARCO", "PXL"
 
-Everything is driven by config.json (and/or environment variables), so
-nothing site-specific is hardcoded -- if BookMyShow/District change their
-markup you only edit config, not code.
+Modes:
+  python poller.py                 one check (laptop or GitHub Actions)
+  python poller.py --loop          laptop: check every 3 min forever (log file)
+  python poller.py --report DATE   print the ranked table for DATE, send nothing
+  python poller.py --test-call     send a test Telegram message + test call
 """
 
+import datetime as dt
 import json
 import os
 import re
 import sys
 import time
 import urllib.parse
-from collections import Counter
 from pathlib import Path
 
 import requests
@@ -30,36 +37,28 @@ CONFIG_PATH = Path(os.environ.get("CONFIG_PATH", ROOT / "config.json"))
 STATE_PATH = Path(os.environ.get("STATE_PATH", ROOT / "state.json"))
 LOCAL_SETTINGS_PATH = Path(os.environ.get("LOCAL_SETTINGS_PATH", ROOT / "local_settings.json"))
 
-# Laptop/cloud hand-off: the laptop writes "<unix time> <0|1>" to the repo
-# variable LAPTOP_HEARTBEAT after every successful check. The cloud run skips
-# (and spends no ScraperAPI credits) while that heartbeat is fresh.
+# Laptop/cloud hand-off. The laptop writes "<unix time> <codes it already alerted>"
+# (e.g. "1797081670 ALUC,AMBH" or "1797081670 -") to the repo variable
+# LAPTOP_HEARTBEAT after every successful check. The cloud is woken every minute
+# but only does a real (paid) check once nobody has checked for CHECK_GAP_SECONDS.
 HEARTBEAT_VAR = "LAPTOP_HEARTBEAT"
-# The cloud is woken every minute but only does a real (paid) check once nobody
-# - laptop or cloud - has checked for this long. Woken every 1 min + 8 min gap
-# means a check always happens within ~9 min of the previous one.
 CHECK_GAP_SECONDS = int(os.environ.get("CHECK_GAP_SECONDS", 8 * 60))
 
-# Look like a real Chrome on Windows -- BMS rejects obvious bots.
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+STATUS_TEXT = {"3": "Available", "2": "Filling fast", "1": "Almost full", "0": "Sold out"}
+
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,*/*;q=0.8"
-    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
     "Upgrade-Insecure-Requests": "1",
-    "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "same-origin",
-    "Sec-Fetch-User": "?1",
 }
 
+
+# ---------------------------------------------------------------- config/state
 
 def load_json(path, default=None):
     if not path.exists():
@@ -73,90 +72,43 @@ def save_json(path, data):
         json.dump(data, fh, indent=2)
 
 
-def load_config():
+def load_config(date_override=None):
     cfg = load_json(CONFIG_PATH, default={}) or {}
+    cfg.update(load_json(LOCAL_SETTINGS_PATH, default={}) or {})  # laptop secrets
 
-    # Laptop-only secrets (Telegram + GitHub heartbeat token). Never commit this file.
-    local = load_json(LOCAL_SETTINGS_PATH, default={}) or {}
-    cfg.update(local)
-
-    # Environment variables override the file (used by GitHub Actions secrets).
-    env_map = {
-        "TARGET_URL": "target_url",
-        "THEATRE": "theatre",
-        "MOVIE": "movie",
-        "REQUESTED_DATE": "requested_date",
+    for env_key, cfg_key in {
         "TELEGRAM_BOT_TOKEN": "telegram_bot_token",
         "TELEGRAM_CHAT_ID": "telegram_chat_id",
-    }
-    for env_key, cfg_key in env_map.items():
+        "CALLMEBOT_USER": "callmebot_user",
+        "REQUESTED_DATE": "requested_date",
+    }.items():
         if os.environ.get(env_key):
             cfg[cfg_key] = os.environ[env_key]
+    if date_override:
+        cfg["requested_date"] = date_override
 
-    if os.environ.get("HEADERS_JSON"):
-        cfg["headers"] = json.loads(os.environ["HEADERS_JSON"])
-
-    # The BMS date is embedded in the URL, so build the URL from the template
-    # and the (possibly overridden) requested_date. Set REQUESTED_DATE=20260717
-    # to point everything at the 17th for a live end-to-end test.
-    if cfg.get("url_template") and cfg.get("requested_date"):
-        cfg["target_url"] = cfg["url_template"].format(date=cfg["requested_date"])
-
-    # Multiple pages (e.g. one per language/format). Open if ANY page shows it.
-    if cfg.get("url_templates") and cfg.get("requested_date"):
-        cfg["target_urls"] = [
-            t.format(date=cfg["requested_date"]) for t in cfg["url_templates"]
-        ]
-        cfg["target_url"] = cfg["target_urls"][0]
-    else:
-        cfg["target_urls"] = [cfg["target_url"]] if cfg.get("target_url") else []
-
-    required = ["target_url", "telegram_bot_token", "telegram_chat_id"]
-    detector = cfg.get("detector")
-    if detector in ("bms_date", "venue_date"):
-        required.append("requested_date")
-    elif detector != "venue_date":
-        required.append("theatre")
-    if detector == "venue_date" and not (cfg.get("venue_code") or cfg.get("venue_codes")):
-        sys.exit("venue_date detector needs 'venue_code' or 'venue_codes'")
-    missing = [k for k in required if not cfg.get(k)]
+    cfg["target_urls"] = [t.format(date=cfg["requested_date"]) for t in cfg["url_templates"]]
+    missing = [k for k in ("telegram_bot_token", "telegram_chat_id", "requested_date", "theatres")
+               if not cfg.get(k)]
     if missing:
         sys.exit(f"Missing required config: {', '.join(missing)}")
     return cfg
 
 
-def send_telegram(token, chat_id, text):
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    resp = requests.post(
-        url,
-        json={"chat_id": chat_id, "text": text, "disable_web_page_preview": False},
-        timeout=30,
-    )
-    resp.raise_for_status()
+def load_state():
+    state = load_json(STATE_PATH, default={}) or {}
+    state.setdefault("open", {})  # venue_code -> True/False (last seen bookable)
+    return state
 
 
-def fetch(cfg, url=None):
-    """
-    Fetch the target URL from an India egress when configured.
+# ---------------------------------------------------------------- fetching
 
-    BookMyShow blocks non-India / datacenter IPs (e.g. GitHub's US runners),
-    so a plain request from CI gets a 403. Two ways to route through India:
-
-    * SCRAPERAPI_KEY  -- routes via ScraperAPI with country_code=in and solves
-                         anti-bot. Easiest for CI. Set it as a repo secret.
-    * PROXY_URL       -- a standard http(s) proxy string, e.g.
-                         "http://user:pass@in-proxy-host:port".
-
-    With neither set, it makes a direct request with browser headers plus a
-    cookie warm-up -- enough only when running from an India IP.
-    """
-    headers = dict(DEFAULT_HEADERS)
-    headers.update(cfg.get("headers", {}))
-
+def fetch(cfg, url):
+    """Laptop: direct request (India IP). Cloud: via ScraperAPI / PROXY_URL."""
     scraper_key = os.environ.get("SCRAPERAPI_KEY")
     if scraper_key:
         api_url = "https://api.scraperapi.com/?" + urllib.parse.urlencode(
-            {"api_key": scraper_key, "country_code": "in", "url": url or cfg["target_url"]}
+            {"api_key": scraper_key, "country_code": "in", "url": url}
         )
         resp = requests.get(api_url, timeout=90)
         resp.raise_for_status()
@@ -164,233 +116,246 @@ def fetch(cfg, url=None):
 
     proxy = os.environ.get("PROXY_URL")
     proxies = {"http": proxy, "https": proxy} if proxy else None
-
     session = requests.Session()
-    session.headers.update(headers)
-
-    # Warm-up: hit the homepage first to pick up cookies (helps soft bot checks).
+    session.headers.update(DEFAULT_HEADERS)
     try:
         session.get("https://in.bookmyshow.com/", timeout=30, proxies=proxies)
     except requests.RequestException:
         pass
-
-    resp = session.get(
-        url or cfg["target_url"],
-        timeout=30,
-        proxies=proxies,
-        headers={"Referer": "https://in.bookmyshow.com/explore/movies-chennai"},
-    )
+    resp = session.get(url, timeout=30, proxies=proxies,
+                       headers={"Referer": "https://in.bookmyshow.com/explore/movies-hyderabad"})
     resp.raise_for_status()
     return resp.text
 
 
-def is_available_bms_date(page_text, cfg):
-    """
-    BookMyShow-specific detector for "a given date has opened for booking".
+# ---------------------------------------------------------------- parsing
 
-    BMS only renders showtimes for the date currently being displayed, and it
-    silently falls back to the nearest available date when you request a date
-    that hasn't opened yet. So the requested date (e.g. 20260720) sits at a
-    low ~3 count (just the date-strip navigation) until it opens, at which
-    point its showtimes render and it becomes the *dominant* date token.
-
-    Rule: open when the requested date is the most-referenced date token on
-    the page and it clears a small floor (well above strip-only noise).
-    """
-    requested = cfg["requested_date"]  # e.g. "20260720"
-    floor = cfg.get("min_references", 10)
-
-    tokens = re.findall(r"20\d{6}", page_text)
-    if not tokens:
-        return False
-
-    counts = Counter(tokens)
-    top_date, _ = counts.most_common(1)[0]
-    requested_count = counts.get(requested, 0)
-
-    return top_date == requested and requested_count >= floor
+def extract_state(html):
+    """Return the parsed window.__INITIAL_STATE__ object, or None."""
+    i = html.find("__INITIAL_STATE__")
+    if i < 0:
+        return None
+    start = html.find("{", i)
+    if start < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(html, start)
+        return obj
+    except ValueError:
+        return None
 
 
-def is_available_venue_date(page_text, cfg):
-    """
-    Theatre-specific detector: is a given venue bookable on a given date?
+def iter_venue_cards(obj):
+    stack = [obj]
+    while stack:
+        o = stack.pop()
+        if isinstance(o, dict):
+            ad = o.get("additionalData")
+            if o.get("type") == "venue-card" and isinstance(ad, dict) and ad.get("venueCode"):
+                yield o
+                continue
+            stack.extend(o.values())
+        elif isinstance(o, list):
+            stack.extend(o)
 
-    BMS renders a per-venue booking link like
-        /cinemas/chennai/<slug>/buytickets/<venueCode>/<date>
-    only when that venue has live shows for that exact date. Because the date
-    is baked into the link, it can't be confused with the silent fallback
-    (a fallback page carries /<code>/<fallbackDate>, not /<code>/<ourDate>).
 
-    Set venue_code (one) or venue_codes (list). With a list, it's open when
-    ANY of them is bookable for the date.
-    """
+def time_code(a):
+    """'1930' from additionalData (showTimeCode, else parse '07:30 PM')."""
+    code = str(a.get("showTimeCode") or "")
+    if re.fullmatch(r"\d{4}", code):
+        return code
+    m = re.match(r"(\d{1,2}):(\d{2})\s*([AP]M)", a.get("showTime", ""), re.I)
+    if not m:
+        return ""
+    h, mnt, ampm = int(m.group(1)), m.group(2), m.group(3).upper()
+    h = h % 12 + (12 if ampm == "PM" else 0)
+    return f"{h:02d}{mnt}"
+
+
+def shows_by_venue(state_obj, date):
+    """{venue_code: [show dict, ...]} for shows on `date`."""
+    out = {}
+    for card in iter_venue_cards(state_obj):
+        code = card["additionalData"]["venueCode"]
+        for sec in card.get("showtimesSections") or []:
+            fmt = ((sec.get("analytics") or {}).get("format") or "").strip()
+            for st in sec.get("showtimes") or []:
+                a = st.get("additionalData") or {}
+                if str(a.get("showDateCode")) != date:
+                    continue  # BMS falls back to another date when ours isn't open
+                out.setdefault(code, []).append({
+                    "time": a.get("showTime", ""),
+                    "time_code": time_code(a),
+                    "screen": (st.get("screenAttr") or a.get("attributes") or "").strip(),
+                    "format": fmt,
+                    "status": str(a.get("availStatus", "")),
+                })
+    return out
+
+
+def matching_shows(theatre, venue_shows, cfg):
+    """Shows at this theatre's wanted screen, in English, after earliest_show."""
+    pats = [p.lower() for p in theatre["screen_match"]]
+    avoid = [p.lower() for p in theatre.get("screen_avoid", [])]
+    earliest = cfg.get("earliest_show", "0000")
+    res = []
+    for s in venue_shows.get(theatre["venue_code"], []):
+        label = f"{s['screen']} {s['format']}".lower()
+        if not any(p in label for p in pats) or any(p in label for p in avoid):
+            continue
+        if not s["format"].lower().startswith("english"):
+            continue
+        if s["time_code"] and s["time_code"] < earliest:
+            continue
+        res.append(s)
+    res.sort(key=lambda s: s["time_code"])
+    return res
+
+
+def ranked_status(cfg, venue_shows):
+    """List of (theatre, shows, bookable_shows) in rank order."""
+    rows = []
+    for t in sorted(cfg["theatres"], key=lambda t: t["rank"]):
+        shows = matching_shows(t, venue_shows, cfg)
+        bookable = [s for s in shows if s["status"] in ("1", "2", "3")]
+        rows.append((t, shows, bookable))
+    return rows
+
+
+def short_status(shows, bookable):
+    if bookable:
+        return f"OPEN ({len(bookable)} show{'s' if len(bookable) > 1 else ''} with seats)"
+    if shows:
+        return "sold out"
+    return "not open yet"
+
+
+# ---------------------------------------------------------------- messages
+
+def pretty_date(d):
+    return dt.date(int(d[:4]), int(d[4:6]), int(d[6:])).strftime("%a, %d %b %Y")
+
+
+def theatre_message(cfg, rows, idx):
+    t, shows, bookable = rows[idx]
+    n = len(rows)
     date = cfg["requested_date"]
-    codes = cfg.get("venue_codes") or [cfg["venue_code"]]
-    return any("/{}/{}".format(code, date) in page_text for code in codes)
-
-
-def is_available(page_text, cfg):
-    detector = cfg.get("detector")
-    if detector == "venue_date":
-        return is_available_venue_date(page_text, cfg)
-    if detector == "bms_date":
-        return is_available_bms_date(page_text, cfg)
-    return is_available_generic(page_text, cfg)
-
-
-def is_available_generic(page_text, cfg):
-    """
-    Booking is considered OPEN for the target theatre when the theatre name
-    is present AND at least one 'booking is live' signal is present.
-
-    Matching is case-insensitive and ignores extra whitespace so small
-    formatting differences don't cause misses.
-    """
-    haystack = re.sub(r"\s+", " ", page_text).lower()
-
-    theatre = re.sub(r"\s+", " ", cfg["theatre"]).lower().strip()
-    if theatre not in haystack:
-        return False
-
-    # If the movie name is configured, require it too (avoids false hits when
-    # the theatre is listed for other movies).
-    movie = cfg.get("movie")
-    if movie:
-        if re.sub(r"\s+", " ", movie).lower().strip() not in haystack:
-            return False
-
-    # Signals that booking is actually live rather than "coming soon".
-    open_signals = cfg.get(
-        "open_signals",
-        ["book tickets", "book now", '"showtimes"', "showtime", "select seats"],
-    )
-    # Signals that it's NOT yet open -- if present near-exclusively, treat as closed.
-    closed_signals = cfg.get("closed_signals", ["notify me", "coming soon"])
-
-    has_open = any(s.lower() in haystack for s in open_signals)
-    only_closed = any(s.lower() in haystack for s in closed_signals) and not has_open
-
-    return has_open and not only_closed
-
-
-def build_open_message(cfg, page_text):
-    """Telegram text for a date/venue opening, with the date, time and links."""
-    import datetime as dt
-
-    rd = cfg["requested_date"]
-    day = dt.date(int(rd[0:4]), int(rd[4:6]), int(rd[6:8]))
-    pretty = day.strftime("%a, %d %b %Y")  # e.g. Fri, 25 Dec 2026
-
-    ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
-    seen = ist.strftime("%I:%M %p IST, %d %b")
-
-    venue = cfg.get("venue_label") or cfg.get("venue_code") or ""
-
-    # Direct link to the theatre's own page for that date, if the page has one.
-    venue_link = ""
-    codes = cfg.get("venue_codes") or ([cfg["venue_code"]] if cfg.get("venue_code") else [])
-    for code in codes:
-        m = re.search(r'/cinemas/[^"\'\s<>]*?/{}/{}'.format(re.escape(code), rd), page_text or "")
-        if m:
-            venue_link = "https://in.bookmyshow.com" + m.group(0)
-            break
-
     lines = [
-        "Booking OPEN",
-        f"Movie: {cfg.get('movie', 'Movie')}",
+        f"OPEN: #{t['rank']} of {n} - {t['name']}",
+        f"Movie: {cfg.get('movie', '')} (English)",
+        f"Date: {pretty_date(date)}",
+        "",
+        "Shows:",
     ]
-    if venue:
-        lines.append(f"Theatre: {venue}")
-    lines.append(f"Date: {pretty}")
-    lines.append(f"Spotted: {seen}")
-    if cfg.get("note"):
-        lines += ["", cfg["note"]]
-    lines.append("")
-    if venue_link:
-        lines.append(f"Theatre page: {venue_link}")
-    lines.append(f"All shows: {cfg['target_url']}")
+    for s in shows:
+        three_d = " 3D" if "3d" in s["format"].lower() else ""
+        lines.append(f"- {s['time']}  {s['screen']}{three_d}  - {STATUS_TEXT.get(s['status'], '?')}")
+    lines += ["", f"Check these seats: {t['seats']}", ""]
+    higher = rows[:idx]
+    if higher:
+        lines.append("Higher-ranked theatres:")
+        for ht, hs, hb in higher:
+            lines.append(f"- #{ht['rank']} {ht['name']}: {short_status(hs, hb)}")
+        if any(hb for _, _, hb in higher):
+            lines.append("A higher-ranked theatre is open: book that one first!")
+    else:
+        lines.append("This is your #1 choice.")
+    lines += [
+        "",
+        f"Spotted: {dt.datetime.now(IST).strftime('%I:%M %p IST, %d %b')}",
+        f"Book: https://in.bookmyshow.com/cinemas/hyderabad/{t['venue_slug']}/buytickets/{t['venue_code']}/{date}",
+    ]
     return "\n".join(lines)
 
 
-def check_once(cfg):
-    """One check. Returns True/False for availability, or None if every fetch failed."""
-    state = load_json(STATE_PATH, default={"available": False}) or {"available": False}
+def send_telegram(cfg, text):
+    url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
+    resp = requests.post(url, json={"chat_id": cfg["telegram_chat_id"], "text": text,
+                                    "disable_web_page_preview": True}, timeout=30)
+    resp.raise_for_status()
 
-    target_desc = cfg.get("theatre") or cfg.get("requested_date", "target")
-    label = f"{cfg.get('movie', 'movie')} @ {target_desc}"
 
-    available = False
-    fetched_any = False
-    page = ""
+def phone_call(cfg, text):
+    """Ring the phone via a Telegram voice call (CallMeBot). Never raises."""
+    user = (cfg.get("callmebot_user") or "").strip()
+    if not user or "PASTE" in user:
+        print("Call skipped: callmebot_user not set")
+        return
+    try:
+        r = requests.get("http://api.callmebot.com/start.php", timeout=60, params={
+            "user": user, "text": text[:250], "lang": "en-IN-Standard-A",
+            "rpt": "3", "cc": "missed",
+        })
+        print(f"Call requested: HTTP {r.status_code} {r.text[:120]!r}")
+    except requests.RequestException as exc:
+        print(f"Call failed: {exc}")
+
+
+# ---------------------------------------------------------------- one check
+
+def check_once(cfg, skip_codes=()):
+    """Fetch, alert on newly-open theatres. Returns the state dict, or None if
+    BookMyShow couldn't be read."""
+    venue_shows = None
     for url in cfg["target_urls"]:
         try:
-            page = fetch(cfg, url)
+            html = fetch(cfg, url)
         except requests.RequestException as exc:
-            # Transient network/blocking errors shouldn't crash the run.
-            print(f"[{label}] fetch failed for {url}: {exc}")
+            print(f"fetch failed for {url}: {exc}")
             continue
-        fetched_any = True
-        hit = is_available(page, cfg)
-        print(f"[{label}] {url} -> {hit} ({len(page)} bytes)")
-        if hit:
-            available = True
-            cfg["target_url"] = url  # link the alert to the page that matched
-            break  # stop early to save ScraperAPI credits
-
-    if not fetched_any:
-        print(f"[{label}] every fetch failed; leaving state unchanged")
+        st = extract_state(html)
+        if st is None:
+            print(f"page had no showtimes data ({len(html)} bytes) - blocked or changed?")
+            continue
+        venue_shows = shows_by_venue(st, cfg["requested_date"])
+        break
+    if venue_shows is None:
         return None
 
-    print(f"[{label}] available={available} (was {state.get('available')})")
+    state = load_state()
+    rows = ranked_status(cfg, venue_shows)
+    newly_open = []
+    for i, (t, shows, bookable) in enumerate(rows):
+        code = t["venue_code"]
+        is_open = bool(bookable)
+        print(f"#{t['rank']} {t['name']}: {short_status(shows, bookable)}")
+        was_open = state["open"].get(code, False) or code in skip_codes
+        if is_open and not was_open:
+            newly_open.append(i)
+        state["open"][code] = is_open
 
-    if available and not state.get("available"):
-        if cfg.get("detector") in ("bms_date", "venue_date"):
-            msg = build_open_message(cfg, page)
-        else:
-            msg = (
-                f"Booking is OPEN\n\n"
-                f"{cfg.get('movie', 'Movie')}\n"
-                f"Theatre: {cfg['theatre']}\n\n"
-                f"Book here: {cfg['target_url']}"
-            )
-        send_telegram(cfg["telegram_bot_token"], cfg["telegram_chat_id"], msg)
-        print(f"[{label}] notification sent")
+    for i in newly_open:
+        send_telegram(cfg, theatre_message(cfg, rows, i))
+        print(f"Telegram sent for #{rows[i][0]['rank']} {rows[i][0]['name']}")
+    if newly_open:
+        best = rows[newly_open[0]][0]
+        phone_call(cfg, f"Movie alert! Number {best['rank']}, {best['call_name']}, is open for "
+                        f"December {int(cfg['requested_date'][6:])}. Check Telegram now.")
 
-    # Persist current state so we don't re-alert every run.
-    if available != state.get("available"):
-        state["available"] = available
-        state["checked_at"] = int(time.time())
-        save_json(STATE_PATH, state)
-
-    return available
+    state["checked_at"] = int(time.time())
+    save_json(STATE_PATH, state)
+    return state
 
 
-def cloud_should_skip():
-    """
-    In GitHub Actions: skip unless nobody has checked for CHECK_GAP_SECONDS.
-    "Last check" = the newer of the laptop's heartbeat and the cloud's own last check.
-    """
-    now = int(time.time())
-    laptop_ts, laptop_found_open = 0, False
+# ---------------------------------------------------------------- laptop <-> cloud
+
+def parse_heartbeat():
     raw = (os.environ.get(HEARTBEAT_VAR) or "").strip()
-    if raw:
-        try:
-            parts = raw.split()
-            laptop_ts = int(parts[0])
-            laptop_found_open = len(parts) > 1 and parts[1] == "1"
-        except (ValueError, IndexError):
-            print(f"Unreadable heartbeat {raw!r}; ignoring it.")
+    try:
+        parts = raw.split()
+        ts = int(parts[0])
+        codes = set() if len(parts) < 2 or parts[1] == "-" else set(parts[1].split(","))
+        return ts, codes
+    except (ValueError, IndexError):
+        return 0, set()
 
-    if laptop_found_open:
-        print("Laptop already found booking open and alerted; cloud skips.")
-        return True
 
+def cloud_should_skip(laptop_ts):
     state = load_json(STATE_PATH, default={}) or {}
     cloud_ts = int(state.get("cloud_checked_at", 0) or 0)
-
     last = max(laptop_ts, cloud_ts)
-    age = now - last
     who = "laptop" if laptop_ts >= cloud_ts else "cloud"
+    age = int(time.time()) - last
     if last and age < CHECK_GAP_SECONDS:
         print(f"Last check by {who} {age}s ago (< {CHECK_GAP_SECONDS}s); skipping, 0 credits used.")
         return True
@@ -398,63 +363,82 @@ def cloud_should_skip():
     return False
 
 
-def send_heartbeat(cfg, available):
-    """Laptop only: write '<unix time> <0|1>' to the repo variable LAPTOP_HEARTBEAT."""
-    token = cfg.get("github_token")
-    repo = cfg.get("github_repo")  # "username/repo"
+def send_heartbeat(cfg, state):
+    token, repo = cfg.get("github_token"), cfg.get("github_repo")
     if not token or not repo:
-        print("Heartbeat skipped: github_token / github_repo not set in local_settings.json")
+        print("Heartbeat skipped: github_token / github_repo not set")
         return
-    value = f"{int(time.time())} {1 if available else 0}"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {token}",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
+    open_codes = sorted(c for c, v in state["open"].items() if v)
+    value = f"{int(time.time())} {','.join(open_codes) or '-'}"
+    headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+               "X-GitHub-Api-Version": "2022-11-28"}
     base = f"https://api.github.com/repos/{repo}/actions/variables"
     body = {"name": HEARTBEAT_VAR, "value": value}
     try:
         r = requests.patch(f"{base}/{HEARTBEAT_VAR}", headers=headers, json=body, timeout=30)
-        if r.status_code == 404:  # first run: variable doesn't exist yet
+        if r.status_code == 404:
             r = requests.post(base, headers=headers, json=body, timeout=30)
-        if r.status_code >= 300:
-            print(f"Heartbeat failed: HTTP {r.status_code} {r.text[:200]}")
-        else:
-            print(f"Heartbeat sent: {value}")
+        print(f"Heartbeat {'sent' if r.status_code < 300 else 'failed: HTTP %s' % r.status_code}: {value}")
     except requests.RequestException as exc:
         print(f"Heartbeat failed: {exc}")
 
 
-def main():
-    in_cloud = os.environ.get("GITHUB_ACTIONS") == "true"
+# ---------------------------------------------------------------- entry points
 
-    if in_cloud:
-        if cloud_should_skip():
+def report(date):
+    cfg = load_config(date_override=date)
+    html = fetch(cfg, cfg["target_urls"][0])
+    st = extract_state(html)
+    if st is None:
+        sys.exit(f"No showtimes data in page ({len(html)} bytes).")
+    rows = ranked_status(cfg, shows_by_venue(st, date))
+    print(f"Ranked report for {pretty_date(date)} (English, from {cfg.get('earliest_show')}):")
+    for t, shows, bookable in rows:
+        print(f"\n#{t['rank']} {t['name']}: {short_status(shows, bookable)}")
+        for s in shows:
+            print(f"   {s['time']}  {s['screen']}  [{s['format']}]  {STATUS_TEXT.get(s['status'], '?')}")
+
+
+def test_call():
+    cfg = load_config()
+    send_telegram(cfg, "Movie-Alert test message. If you got this, Telegram alerts work.")
+    print("Test Telegram message sent.")
+    phone_call(cfg, "This is a test call from your movie alert bot. Calls are working.")
+
+
+def main():
+    if "--report" in sys.argv:
+        report(sys.argv[sys.argv.index("--report") + 1])
+        return 0
+    if "--test-call" in sys.argv:
+        test_call()
+        return 0
+
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        laptop_ts, laptop_codes = parse_heartbeat()
+        if cloud_should_skip(laptop_ts):
             return 0
-        result = check_once(load_config())
-        if result is not None:  # record successful cloud checks for the gap timer
-            state = load_json(STATE_PATH, default={"available": False}) or {"available": False}
+        state = check_once(load_config(), skip_codes=laptop_codes)
+        if state is not None:
             state["cloud_checked_at"] = int(time.time())
             save_json(STATE_PATH, state)
         return 0
 
-    # Laptop mode. "--loop" keeps checking every N seconds (default 180).
     loop = "--loop" in sys.argv
     interval = int(os.environ.get("CHECK_EVERY_SECONDS", 180))
     if loop:
-        # Started hidden at login (pythonw), so write output to a log file instead.
         log = open(ROOT / "local_log.txt", "a", encoding="utf-8", buffering=1)
         sys.stdout = sys.stderr = log
     while True:
         print(time.strftime("--- %d %b %H:%M:%S ---"))
         try:
-            cfg = load_config()  # re-read each time so config edits apply live
-            result = check_once(cfg)
-            if result is not None:  # only report "alive" if BookMyShow answered
-                send_heartbeat(cfg, result)
+            cfg = load_config()
+            state = check_once(cfg)
+            if state is not None:  # only report "alive" if BookMyShow answered
+                send_heartbeat(cfg, state)
         except SystemExit:
             raise
-        except Exception as exc:  # never let one bad run kill the loop
+        except Exception as exc:
             print(f"Run error: {exc!r}")
         sys.stdout.flush()
         if not loop:
