@@ -1,4 +1,12 @@
 {
   "available": false,
-  "cloud_checked_at": 1795941632
+  "cloud_checked_at": 1797102928,
+  "open": {
+    "ALUC": false,
+    "PRHN": false,
+    "AMBH": false,
+    "ACAS": false,
+    "PIIC": false
+  },
+  "checked_at": 1797102928
 }
