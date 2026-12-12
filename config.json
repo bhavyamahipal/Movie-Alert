@@ -1,8 +1,9 @@
 {
   "movie": "Avengers: Doomsday",
   "requested_date": "20261225",
-  "earliest_show": "1200",
+  "earliest_show": "1100",
   "callmebot_user": "@ForWatchingDoomsday",
+  "ntfy_topic": "doomsday-alert-1d83fe42aa",
   "url_templates": [
     "https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/buytickets/ET00439706/{date}?etCodes=*&language=English&refEventCode=ET00439706"
   ],

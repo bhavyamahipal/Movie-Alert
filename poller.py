@@ -268,27 +268,88 @@ def theatre_message(cfg, rows, idx):
     return "\n".join(lines)
 
 
-def send_telegram(cfg, text):
+def send_telegram(cfg, text, attempts=3):
+    """Send a Telegram message, retrying short network blips. Returns True/False."""
     url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
-    resp = requests.post(url, json={"chat_id": cfg["telegram_chat_id"], "text": text,
-                                    "disable_web_page_preview": True}, timeout=30)
-    resp.raise_for_status()
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.post(url, json={"chat_id": cfg["telegram_chat_id"], "text": text,
+                                            "disable_web_page_preview": True}, timeout=20)
+            resp.raise_for_status()
+            return True
+        except requests.RequestException as exc:
+            # Never print the URL: it contains the bot token.
+            print(f"Telegram send failed (try {attempt}/{attempts}): {type(exc).__name__}")
+            if attempt < attempts:
+                time.sleep(10)
+    return False
 
 
-def phone_call(cfg, text):
-    """Ring the phone via a Telegram voice call (CallMeBot). Never raises."""
+def send_ntfy(cfg, title, text):
+    """Phone alarm via the free ntfy app: max priority (rings until dismissed if
+    'Keep alerting for highest priority' is on in the app). Never raises."""
+    topic = (cfg.get("ntfy_topic") or "").strip()
+    if not topic:
+        return False
+    for attempt in range(1, 4):
+        try:
+            r = requests.post(f"https://ntfy.sh/{topic}", data=text.encode("utf-8"), timeout=20,
+                              headers={"Title": title.encode("utf-8"), "Priority": "5",
+                                       "Tags": "rotating_light,movie_camera"})
+            r.raise_for_status()
+            print("ntfy alarm sent")
+            return True
+        except requests.RequestException as exc:
+            print(f"ntfy send failed (try {attempt}/3): {type(exc).__name__}")
+            if attempt < 3:
+                time.sleep(10)
+    return False
+
+
+CALL_ATTEMPTS = 5
+CALL_RETRY_SECONDS = 120
+
+
+def _call_worker(user, text):
+    # CallMeBot needs the user's "+" / "@" sent as-is (it rejects "%2B").
+    url = ("http://api.callmebot.com/start.php?source=auth&user="
+           + urllib.parse.quote(user.replace(" ", ""), safe="+@")
+           + "&" + urllib.parse.urlencode({"text": text[:250], "lang": "en-IN-Standard-A",
+                                           "rpt": "3", "cc": "missed"}))
+    for attempt in range(1, CALL_ATTEMPTS + 1):
+        try:
+            r = requests.get(url, timeout=90)
+            # CallMeBot answers with an HTML page; keep only its readable text.
+            body = re.sub(r"(?is)<(script|style|head).*?</\1>", " ", r.text)
+            body = re.sub(r"<[^>]+>", " ", body)
+            body = re.sub(r"\s+", " ", body).strip()
+        except requests.RequestException as exc:
+            body = f"request failed: {exc}"
+        print(f"Call attempt {attempt}/{CALL_ATTEMPTS}: CallMeBot says: {body[:400]}")
+        sys.stdout.flush()
+        if re.search(r"not authori[sz]ed|wrong format", body, re.I):
+            return  # retrying won't help; fix config/authorization
+        if not re.search(r"flood|too many|busy|request failed|skip", body, re.I):
+            return  # call went through
+        if attempt < CALL_ATTEMPTS:
+            print(f"CallMeBot is busy; retrying the call in {CALL_RETRY_SECONDS // 60} min.")
+            sys.stdout.flush()
+            time.sleep(CALL_RETRY_SECONDS)
+    print("Gave up calling after several tries - rely on the Telegram message.")
+
+
+def phone_call(cfg, text, wait=False):
+    """Ring the phone via a Telegram voice call (CallMeBot), retrying in the
+    background so checking continues meanwhile. Never raises."""
     user = (cfg.get("callmebot_user") or "").strip()
     if not user or "PASTE" in user:
         print("Call skipped: callmebot_user not set")
         return
-    try:
-        r = requests.get("http://api.callmebot.com/start.php", timeout=60, params={
-            "user": user, "text": text[:250], "lang": "en-IN-Standard-A",
-            "rpt": "3", "cc": "missed",
-        })
-        print(f"Call requested: HTTP {r.status_code} {r.text[:120]!r}")
-    except requests.RequestException as exc:
-        print(f"Call failed: {exc}")
+    import threading
+    t = threading.Thread(target=_call_worker, args=(user, text), daemon=False)
+    t.start()
+    if wait:
+        t.join()
 
 
 # ---------------------------------------------------------------- one check
@@ -325,10 +386,18 @@ def check_once(cfg, skip_codes=()):
         state["open"][code] = is_open
 
     for i in newly_open:
-        send_telegram(cfg, theatre_message(cfg, rows, i))
-        print(f"Telegram sent for #{rows[i][0]['rank']} {rows[i][0]['name']}")
+        t = rows[i][0]
+        if send_telegram(cfg, theatre_message(cfg, rows, i)):
+            print(f"Telegram sent for #{t['rank']} {t['name']}")
+        else:
+            # Not delivered: forget it so the next check alerts again.
+            state["open"][t["venue_code"]] = False
+            print(f"Telegram FAILED for #{t['rank']} {t['name']}; will retry next check")
     if newly_open:
         best = rows[newly_open[0]][0]
+        send_ntfy(cfg, f"BOOK NOW: #{best['rank']} {best['name']}",
+                  f"{cfg.get('movie', '')} is open for {pretty_date(cfg['requested_date'])}. "
+                  f"Check Telegram for shows and seats.")
         phone_call(cfg, f"Movie alert! Number {best['rank']}, {best['call_name']}, is open for "
                         f"December {int(cfg['requested_date'][6:])}. Check Telegram now.")
 
@@ -401,9 +470,13 @@ def report(date):
 
 def test_call():
     cfg = load_config()
-    send_telegram(cfg, "Movie-Alert test message. If you got this, Telegram alerts work.")
-    print("Test Telegram message sent.")
-    phone_call(cfg, "This is a test call from your movie alert bot. Calls are working.")
+    if send_telegram(cfg, "Movie-Alert test message. If you got this, Telegram alerts work."):
+        print("Test Telegram message sent.")
+    else:
+        print("Test Telegram message FAILED - check the laptop's internet. Trying the call anyway.")
+    if cfg.get("ntfy_topic"):
+        send_ntfy(cfg, "Movie-Alert TEST", "If your phone is ringing, the alarm works. Tap to stop.")
+    phone_call(cfg, "This is a test call from your movie alert bot. Calls are working.", wait=True)
 
 
 def main():
