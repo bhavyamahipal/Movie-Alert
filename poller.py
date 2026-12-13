@@ -272,16 +272,17 @@ def theatre_message(cfg, rows, idx):
     t, shows, bookable = rows[idx]
     n = len(rows)
     date = cfg["requested_date"]
-    lines = [f"OPEN: #{t['rank']} of {n} - {t['name']}"]
+    lines = []
     if tickets_text(cfg):
-        lines.append(f"BOOK {tickets_text(cfg)} (paid only)")
+        # Set apart with blank lines so the count is visible at a glance.
+        lines += [f"BOOK {tickets_text(cfg)}", "", "", ""]
     lines += [
+        f"OPEN: #{t['rank']} of {n} - {t['name']}",
         f"Movie: {cfg.get('movie', '')} (English)",
         f"Date: {pretty_date(date)}",
+        "",
+        "Shows:",
     ]
-    if str(cfg.get("note", "")).strip():
-        lines.append(f"Note: {cfg['note']}")
-    lines += ["", "Shows:"]
     for s in shows:
         three_d = " 3D" if "3d" in s["format"].lower() else ""
         lines.append(f"- {s['time']}  {s['screen']}{three_d}  - {STATUS_TEXT.get(s['status'], '?')}")
