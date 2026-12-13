@@ -2,6 +2,8 @@
   "movie": "Avengers: Doomsday",
   "requested_date": "20261225",
   "earliest_show": "1100",
+  "tickets_to_book": 0,
+  "note": "",
   "callmebot_user": "@ForWatchingDoomsday",
   "ntfy_topic": "doomsday-alert-1d83fe42aa",
   "url_templates": [

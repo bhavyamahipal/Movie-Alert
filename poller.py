@@ -72,9 +72,32 @@ def save_json(path, data):
         json.dump(data, fh, indent=2)
 
 
+def fetch_repo_config(repo):
+    """Laptop: download config.json from the GitHub repo so it's edited in ONE
+    place. Saves a local copy; returns None (use the local copy) on any problem."""
+    url = f"https://raw.githubusercontent.com/{repo}/main/config.json?t={int(time.time())}"
+    try:
+        r = requests.get(url, timeout=20, headers={"Cache-Control": "no-cache"})
+        r.raise_for_status()
+        cfg = json.loads(r.text)
+    except (requests.RequestException, ValueError) as exc:
+        print(f"Couldn't use config.json from GitHub ({type(exc).__name__}); using local copy.")
+        return None
+    try:
+        save_json(CONFIG_PATH, cfg)  # keep the laptop copy in sync
+    except OSError:
+        pass
+    return cfg
+
+
 def load_config(date_override=None):
-    cfg = load_json(CONFIG_PATH, default={}) or {}
-    cfg.update(load_json(LOCAL_SETTINGS_PATH, default={}) or {})  # laptop secrets
+    local = load_json(LOCAL_SETTINGS_PATH, default={}) or {}  # laptop secrets
+    cfg = None
+    if os.environ.get("GITHUB_ACTIONS") != "true" and local.get("github_repo"):
+        cfg = fetch_repo_config(local["github_repo"])
+    if cfg is None:
+        cfg = load_json(CONFIG_PATH, default={}) or {}
+    cfg.update(local)
 
     for env_key, cfg_key in {
         "TELEGRAM_BOT_TOKEN": "telegram_bot_token",
@@ -236,17 +259,29 @@ def pretty_date(d):
     return dt.date(int(d[:4]), int(d[4:6]), int(d[6:])).strftime("%a, %d %b %Y")
 
 
+def tickets_text(cfg):
+    """'4 TICKETS' from config 'tickets_to_book', or '' if not set."""
+    try:
+        n = int(cfg.get("tickets_to_book") or 0)
+    except (TypeError, ValueError):
+        return ""
+    return f"{n} TICKET{'S' if n != 1 else ''}" if n > 0 else ""
+
+
 def theatre_message(cfg, rows, idx):
     t, shows, bookable = rows[idx]
     n = len(rows)
     date = cfg["requested_date"]
-    lines = [
-        f"OPEN: #{t['rank']} of {n} - {t['name']}",
+    lines = [f"OPEN: #{t['rank']} of {n} - {t['name']}"]
+    if tickets_text(cfg):
+        lines.append(f"BOOK {tickets_text(cfg)} (paid only)")
+    lines += [
         f"Movie: {cfg.get('movie', '')} (English)",
         f"Date: {pretty_date(date)}",
-        "",
-        "Shows:",
     ]
+    if str(cfg.get("note", "")).strip():
+        lines.append(f"Note: {cfg['note']}")
+    lines += ["", "Shows:"]
     for s in shows:
         three_d = " 3D" if "3d" in s["format"].lower() else ""
         lines.append(f"- {s['time']}  {s['screen']}{three_d}  - {STATUS_TEXT.get(s['status'], '?')}")
@@ -395,11 +430,14 @@ def check_once(cfg, skip_codes=()):
             print(f"Telegram FAILED for #{t['rank']} {t['name']}; will retry next check")
     if newly_open:
         best = rows[newly_open[0]][0]
-        send_ntfy(cfg, f"BOOK NOW: #{best['rank']} {best['name']}",
+        count = f" {tickets_text(cfg)}" if tickets_text(cfg) else ""
+        send_ntfy(cfg, f"BOOK{count} NOW: #{best['rank']} {best['name']}",
                   f"{cfg.get('movie', '')} is open for {pretty_date(cfg['requested_date'])}. "
                   f"Check Telegram for shows and seats.")
         phone_call(cfg, f"Movie alert! Number {best['rank']}, {best['call_name']}, is open for "
-                        f"December {int(cfg['requested_date'][6:])}. Check Telegram now.")
+                        f"December {int(cfg['requested_date'][6:])}. "
+                        + (f"Book {tickets_text(cfg).lower()}. " if tickets_text(cfg) else "")
+                        + "Check Telegram now.")
 
     state["checked_at"] = int(time.time())
     save_json(STATE_PATH, state)
