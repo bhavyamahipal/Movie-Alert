@@ -130,12 +130,25 @@ def fetch(cfg, url):
     """Laptop: direct request (India IP). Cloud: via ScraperAPI / PROXY_URL."""
     scraper_key = os.environ.get("SCRAPERAPI_KEY")
     if scraper_key:
-        api_url = "https://api.scraperapi.com/?" + urllib.parse.urlencode(
-            {"api_key": scraper_key, "country_code": "in", "url": url}
-        )
-        resp = requests.get(api_url, timeout=90)
-        resp.raise_for_status()
-        return resp.text
+        # India IP first. The free plan may refuse geotargeting (403); then try
+        # ScraperAPI's normal pool once, in case BookMyShow lets it through.
+        last_exc = None
+        for params in ({"api_key": scraper_key, "country_code": "in", "url": url},
+                       {"api_key": scraper_key, "url": url}):
+            try:
+                resp = requests.get("https://api.scraperapi.com/?" + urllib.parse.urlencode(params),
+                                    timeout=90)
+                resp.raise_for_status()
+                if "country_code" not in params:
+                    print("ScraperAPI worked WITHOUT India geotargeting")
+                return resp.text
+            except requests.HTTPError as exc:
+                code = exc.response.status_code if exc.response is not None else "?"
+                body = (exc.response.text[:200] if exc.response is not None else "").strip()
+                print(f"ScraperAPI {'(India IP)' if 'country_code' in params else '(any IP)'} "
+                      f"refused: HTTP {code} {body}")
+                last_exc = exc
+        raise last_exc
 
     proxy = os.environ.get("PROXY_URL")
     proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -228,6 +241,8 @@ def matching_shows(theatre, venue_shows, cfg):
             continue
         if not s["format"].lower().startswith("english"):
             continue
+        if cfg.get("only_2d") and re.search(r"3\s*d\b", label, re.I):
+            continue  # 3D (incl. 4DX 3D) excluded when only_2d is on
         if s["time_code"] and s["time_code"] < earliest:
             continue
         res.append(s)
@@ -321,22 +336,22 @@ def send_telegram(cfg, text, attempts=3):
     return False
 
 
-def send_ntfy(cfg, title, text):
-    """Phone alarm via the free ntfy app: max priority (rings until dismissed if
-    'Keep alerting for highest priority' is on in the app). Never raises."""
-    topic = (cfg.get("ntfy_topic") or "").strip()
+def send_ntfy(cfg, title, text, topic_key="ntfy_topic", priority="5"):
+    """Phone alert via the free ntfy app. Priority 5 = max (rings until dismissed
+    if 'Keep alerting for highest priority' is on in the app). Never raises."""
+    topic = (cfg.get(topic_key) or "").strip()
     if not topic:
         return False
     for attempt in range(1, 4):
         try:
             r = requests.post(f"https://ntfy.sh/{topic}", data=text.encode("utf-8"), timeout=20,
-                              headers={"Title": title.encode("utf-8"), "Priority": "5",
+                              headers={"Title": title.encode("utf-8"), "Priority": priority,
                                        "Tags": "rotating_light,movie_camera"})
             r.raise_for_status()
-            print("ntfy alarm sent")
+            print(f"ntfy sent ({topic_key})")
             return True
         except requests.RequestException as exc:
-            print(f"ntfy send failed (try {attempt}/3): {type(exc).__name__}")
+            print(f"ntfy send failed ({topic_key}, try {attempt}/3): {type(exc).__name__}")
             if attempt < 3:
                 time.sleep(10)
     return False
@@ -432,9 +447,12 @@ def check_once(cfg, skip_codes=()):
     if newly_open:
         best = rows[newly_open[0]][0]
         count = f" {tickets_text(cfg)}" if tickets_text(cfg) else ""
-        send_ntfy(cfg, f"BOOK{count} NOW: #{best['rank']} {best['name']}",
+        title = f"BOOK{count} NOW: #{best['rank']} {best['name']}"
+        send_ntfy(cfg, title,
                   f"{cfg.get('movie', '')} is open for {pretty_date(cfg['requested_date'])}. "
                   f"Check Telegram for shows and seats.")
+        # Second phone (ntfy only): full details, since it has no Telegram message.
+        send_ntfy(cfg, title, theatre_message(cfg, rows, newly_open[0]), topic_key="ntfy_topic_2")
         phone_call(cfg, f"Movie alert! Number {best['rank']}, {best['call_name']}, is open for "
                         f"December {int(cfg['requested_date'][6:])}. "
                         + (f"Book {tickets_text(cfg).lower()}. " if tickets_text(cfg) else "")
@@ -469,6 +487,29 @@ def cloud_should_skip(laptop_ts):
         return True
     print(f"Last check by {who} {age}s ago; laptop looks off, cloud checks now.")
     return False
+
+
+LAPTOP_WARN_EVERY_SECONDS = int(os.environ.get("LAPTOP_WARN_EVERY_SECONDS", 60 * 60))
+
+
+def warn_laptop_off(cfg, laptop_ts):
+    """Cloud only: ntfy the SECOND phone (only) that the laptop bot has gone
+    quiet. At most once an hour while it stays quiet."""
+    if not (cfg.get("ntfy_topic_2") or "").strip():
+        return
+    state = load_json(STATE_PATH, default={}) or {}
+    now = int(time.time())
+    if now - int(state.get("laptop_warned_at", 0) or 0) < LAPTOP_WARN_EVERY_SECONDS:
+        return
+    mins = f"{(now - laptop_ts) // 60} min" if laptop_ts else "a while"
+    if send_ntfy(cfg, "Movie bot: laptop is OFF",
+                 f"The laptop hasn't checked BookMyShow for {mins}. Please check it is on, "
+                 "awake, plugged in and online, and that the bot is running "
+                 "(double-click C:\\movie-alert\\start_bot.bat).",
+                 topic_key="ntfy_topic_2", priority="4"):
+        state["laptop_warned_at"] = now
+        save_json(STATE_PATH, state)
+        print("Laptop-off warning sent to second phone")
 
 
 def send_heartbeat(cfg, state):
@@ -515,6 +556,10 @@ def test_call():
         print("Test Telegram message FAILED - check the laptop's internet. Trying the call anyway.")
     if cfg.get("ntfy_topic"):
         send_ntfy(cfg, "Movie-Alert TEST", "If your phone is ringing, the alarm works. Tap to stop.")
+    if cfg.get("ntfy_topic_2"):
+        send_ntfy(cfg, "Movie-Alert TEST (second phone)",
+                  "If you see this, this phone will get ticket alerts and laptop-off alerts.",
+                  topic_key="ntfy_topic_2")
     phone_call(cfg, "This is a test call from your movie alert bot. Calls are working.", wait=True)
 
 
@@ -530,10 +575,12 @@ def main():
         laptop_ts, laptop_codes = parse_heartbeat()
         if cloud_should_skip(laptop_ts):
             return 0
-        state = check_once(load_config(), skip_codes=laptop_codes)
+        cfg = load_config()
+        state = check_once(cfg, skip_codes=laptop_codes)
         if state is not None:
             state["cloud_checked_at"] = int(time.time())
             save_json(STATE_PATH, state)
+        warn_laptop_off(cfg, laptop_ts)
         return 0
 
     loop = "--loop" in sys.argv
