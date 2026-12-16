@@ -5,6 +5,7 @@
   "tickets_to_book": 8,
   "callmebot_user": "@ForWatchingDoomsday",
   "ntfy_topic": "doomsday-alert-1d83fe42aa",
+  "ntfy_topic_2": "doomsday-family-03011b0a7b",
   "url_templates": [
     "https://in.bookmyshow.com/movies/hyderabad/avengers-doomsday/buytickets/ET00439706/{date}?etCodes=*&language=English&refEventCode=ET00439706"
   ],
