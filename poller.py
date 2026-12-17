@@ -489,27 +489,53 @@ def cloud_should_skip(laptop_ts):
     return False
 
 
-LAPTOP_WARN_EVERY_SECONDS = int(os.environ.get("LAPTOP_WARN_EVERY_SECONDS", 60 * 60))
+_single_instance_lock = None
+LAPTOP_DOWN_AFTER_SECONDS = int(os.environ.get("LAPTOP_DOWN_AFTER_SECONDS", 10 * 60))
+LAPTOP_REMIND_EVERY_SECONDS = int(os.environ.get("LAPTOP_REMIND_EVERY_SECONDS", 3 * 60))
+LAPTOP_BACK_WITHIN_SECONDS = 5 * 60
 
 
-def warn_laptop_off(cfg, laptop_ts):
-    """Cloud only: ntfy the SECOND phone (only) that the laptop bot has gone
-    quiet. At most once an hour while it stays quiet."""
-    if not (cfg.get("ntfy_topic_2") or "").strip():
-        return
+def laptop_watch(laptop_ts):
+    """Cloud only, runs every minute: ntfy the SECOND phone (only) when the
+    laptop has been quiet for 10 min, remind every 3 min while it stays quiet,
+    and say when it's working again."""
+    if not laptop_ts:
+        return  # laptop never checked in yet; nothing to compare against
     state = load_json(STATE_PATH, default={}) or {}
     now = int(time.time())
-    if now - int(state.get("laptop_warned_at", 0) or 0) < LAPTOP_WARN_EVERY_SECONDS:
+    age = now - laptop_ts
+    warned_at = int(state.get("laptop_warned_at", 0) or 0)
+    if age < LAPTOP_BACK_WITHIN_SECONDS:
+        if warned_at:  # it was down and has recovered
+            cfg = load_config()
+            if send_ntfy(cfg, "Movie bot is working again",
+                         "The laptop is checking BookMyShow again. Nothing else to do.",
+                         topic_key="ntfy_topic_2", priority="3"):
+                state.pop("laptop_warned_at", None)
+                state.pop("laptop_warn_count", None)
+                save_json(STATE_PATH, state)
+                print("Laptop back: all-clear sent to second phone")
         return
-    mins = f"{(now - laptop_ts) // 60} min" if laptop_ts else "a while"
-    if send_ntfy(cfg, "Movie bot: laptop is OFF",
-                 f"The laptop hasn't checked BookMyShow for {mins}. Please check it is on, "
-                 "awake, plugged in and online, and that the bot is running "
-                 "(double-click C:\\movie-alert\\start_bot.bat).",
+    if age < LAPTOP_DOWN_AFTER_SECONDS:
+        return
+    if warned_at and now - warned_at < LAPTOP_REMIND_EVERY_SECONDS:
+        return
+    cfg = load_config()
+    if not (cfg.get("ntfy_topic_2") or "").strip():
+        return
+    n = int(state.get("laptop_warn_count", 0) or 0) + 1
+    title = "Movie bot: laptop is OFF" if n == 1 else f"STILL OFF (reminder {n - 1}): movie bot laptop"
+    if send_ntfy(cfg, title,
+                 f"The laptop hasn't checked BookMyShow for {age // 60} min.\n"
+                 "1) Check the laptop's Wi-Fi / internet is ON (most common cause).\n"
+                 "2) Check the laptop is on, awake and plugged in.\n"
+                 "3) If both are fine: double-click C:\\movie-alert\\start_bot.bat (once).\n"
+                 "Reminders come every 3 min until it works; you'll get 'working again' when fixed.",
                  topic_key="ntfy_topic_2", priority="4"):
         state["laptop_warned_at"] = now
+        state["laptop_warn_count"] = n
         save_json(STATE_PATH, state)
-        print("Laptop-off warning sent to second phone")
+        print(f"Laptop-off alert #{n} sent to second phone")
 
 
 def send_heartbeat(cfg, state):
@@ -573,6 +599,10 @@ def main():
 
     if os.environ.get("GITHUB_ACTIONS") == "true":
         laptop_ts, laptop_codes = parse_heartbeat()
+        try:
+            laptop_watch(laptop_ts)  # every minute, independent of the paid check
+        except Exception as exc:
+            print(f"laptop watch error: {exc!r}")
         if cloud_should_skip(laptop_ts):
             return 0
         cfg = load_config()
@@ -580,12 +610,24 @@ def main():
         if state is not None:
             state["cloud_checked_at"] = int(time.time())
             save_json(STATE_PATH, state)
-        warn_laptop_off(cfg, laptop_ts)
         return 0
 
     loop = "--loop" in sys.argv
     interval = int(os.environ.get("CHECK_EVERY_SECONDS", 180))
     if loop:
+        # Only one copy may run: a second double-click on start_bot.bat just exits.
+        import socket
+        global _single_instance_lock
+        _single_instance_lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            _single_instance_lock.bind(("127.0.0.1", 47291))
+            _single_instance_lock.listen(1)
+        except OSError:
+            with open(ROOT / "local_log.txt", "a", encoding="utf-8") as fh:
+                fh.write(time.strftime("--- %d %b %H:%M:%S --- ") +
+                         "Bot is already running; this extra copy exited.\n")
+            return 0
+
         log = open(ROOT / "local_log.txt", "a", encoding="utf-8", buffering=1)
         sys.stdout = sys.stderr = log
     while True:
