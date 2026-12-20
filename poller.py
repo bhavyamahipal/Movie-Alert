@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("CONFIG_PATH", ROOT / "config.json"))
 STATE_PATH = Path(os.environ.get("STATE_PATH", ROOT / "state.json"))
 LOCAL_SETTINGS_PATH = Path(os.environ.get("LOCAL_SETTINGS_PATH", ROOT / "local_settings.json"))
+LOCAL_OVERRIDES_PATH = Path(os.environ.get("LOCAL_OVERRIDES_PATH", ROOT / "local_overrides.json"))
+BOOKABLE = ("1", "2", "3")
 
 # Laptop/cloud hand-off. The laptop writes "<unix time> <codes it already alerted>"
 # (e.g. "1797081670 ALUC,AMBH" or "1797081670 -") to the repo variable
@@ -97,6 +99,8 @@ def load_config(date_override=None):
         cfg = fetch_repo_config(local["github_repo"])
     if cfg is None:
         cfg = load_json(CONFIG_PATH, default={}) or {}
+    # Laptop-only overrides (beat the GitHub config.json), e.g. {"earliest_show": "1000"}.
+    cfg.update(load_json(LOCAL_OVERRIDES_PATH, default={}) or {})
     cfg.update(local)
 
     for env_key, cfg_key in {
@@ -219,12 +223,21 @@ def shows_by_venue(state_obj, date):
                 a = st.get("additionalData") or {}
                 if str(a.get("showDateCode")) != date:
                     continue  # BMS falls back to another date when ours isn't open
+                sec_ad = sec.get("additionalData") or {}
                 out.setdefault(code, []).append({
                     "time": a.get("showTime", ""),
                     "time_code": time_code(a),
+                    "date_code": str(a.get("showDateCode", "")),
                     "screen": (st.get("screenAttr") or a.get("attributes") or "").strip(),
                     "format": fmt,
                     "status": str(a.get("availStatus", "")),
+                    # Needed for the direct seat-page link.
+                    "session_id": str(a.get("sessionId") or st.get("sessionId")
+                                      or a.get("sessionCode") or ""),
+                    "event_code": str(a.get("eventCode") or st.get("eventCode")
+                                      or sec_ad.get("eventCode")
+                                      or (sec.get("analytics") or {}).get("eventCode") or ""),
+                    "raw_keys": sorted(a.keys()),
                 })
     return out
 
@@ -283,25 +296,65 @@ def tickets_text(cfg):
     return f"{n} TICKET{'S' if n != 1 else ''}" if n > 0 else ""
 
 
-def theatre_message(cfg, rows, idx):
+def event_code_for(cfg, s):
+    """BMS event code (ET...) for this show; 3D/other formats can have their own."""
+    if s.get("event_code", "").startswith("ET"):
+        return s["event_code"]
+    if cfg.get("event_code"):
+        return cfg["event_code"]
+    m = re.search(r"(ET\d{6,})", " ".join(cfg.get("url_templates", [])))
+    return m.group(1) if m else ""
+
+
+def cinema_link(t, date):
+    return (f"https://in.bookmyshow.com/cinemas/hyderabad/{t['venue_slug']}"
+            f"/buytickets/{t['venue_code']}/{date}")
+
+
+def seat_link(cfg, t, s):
+    """Direct link to the seat page of this exact show (day, theatre, time,
+    format all fixed). Falls back to the theatre page if BMS gave no session id."""
+    date = s.get("date_code") or cfg["requested_date"]
+    ev = event_code_for(cfg, s)
+    if s.get("session_id") and ev:
+        return (f"https://in.bookmyshow.com/movies/hyderabad/seat-layout/"
+                f"{ev}/{t['venue_code']}/{s['session_id']}/{date}")
+    return cinema_link(t, date)
+
+
+def show_label(s):
+    three_d = " 3D" if "3d" in s["format"].lower() and "3d" not in s["screen"].lower() else ""
+    return f"{s['time']}  {s['screen']}{three_d}  - {STATUS_TEXT.get(s['status'], '?')}"
+
+
+def theatre_message(cfg, rows, idx, new=()):
+    """new = [(show, reason), ...]; reason is 'NEW SHOW' or 'SEATS BACK'."""
     t, shows, bookable = rows[idx]
     n = len(rows)
     date = cfg["requested_date"]
+    new_keys = {show_key(t, s) for s, _ in new}
     lines = []
     if tickets_text(cfg):
         # Set apart with blank lines so the count is visible at a glance.
         lines += [f"BOOK {tickets_text(cfg)}", "", "", ""]
+    reasons = sorted({r for _, r in new}) or ["OPEN"]
     lines += [
-        f"OPEN: #{t['rank']} of {n} - {t['name']}",
+        f"{' + '.join(reasons)}: #{t['rank']} of {n} - {t['name']}",
         f"Movie: {cfg.get('movie', '')} (English)",
         f"Date: {pretty_date(date)}",
         "",
-        "Shows:",
     ]
-    for s in shows:
-        three_d = " 3D" if "3d" in s["format"].lower() else ""
-        lines.append(f"- {s['time']}  {s['screen']}{three_d}  - {STATUS_TEXT.get(s['status'], '?')}")
-    lines += ["", f"Check these seats: {t['seats']}", ""]
+    if new:
+        lines.append("Book these shows:")
+        for s, reason in new:
+            lines += [f"- {show_label(s)}  [{reason}]", f"  Book: {seat_link(cfg, t, s)}", ""]
+    others = [s for s in shows if show_key(t, s) not in new_keys]
+    if others:
+        lines.append("Other shows here (told before):")
+        for s in others:
+            lines.append(f"- {show_label(s)}")
+        lines.append("")
+    lines += [f"Check these seats: {t['seats']}", ""]
     higher = rows[:idx]
     if higher:
         lines.append("Higher-ranked theatres:")
@@ -311,11 +364,7 @@ def theatre_message(cfg, rows, idx):
             lines.append("A higher-ranked theatre is open: book that one first!")
     else:
         lines.append("This is your #1 choice.")
-    lines += [
-        "",
-        f"Spotted: {dt.datetime.now(IST).strftime('%I:%M %p IST, %d %b')}",
-        f"Book: https://in.bookmyshow.com/cinemas/hyderabad/{t['venue_slug']}/buytickets/{t['venue_code']}/{date}",
-    ]
+    lines += ["", f"Spotted: {dt.datetime.now(IST).strftime('%I:%M %p IST, %d %b')}"]
     return "\n".join(lines)
 
 
@@ -336,7 +385,7 @@ def send_telegram(cfg, text, attempts=3):
     return False
 
 
-def send_ntfy(cfg, title, text, topic_key="ntfy_topic", priority="5"):
+def send_ntfy(cfg, title, text, topic_key="ntfy_topic", priority="5", click=None):
     """Phone alert via the free ntfy app. Priority 5 = max (rings until dismissed
     if 'Keep alerting for highest priority' is on in the app). Never raises."""
     topic = (cfg.get(topic_key) or "").strip()
@@ -344,9 +393,12 @@ def send_ntfy(cfg, title, text, topic_key="ntfy_topic", priority="5"):
         return False
     for attempt in range(1, 4):
         try:
+            headers = {"Title": title.encode("utf-8"), "Priority": priority,
+                       "Tags": "rotating_light,movie_camera"}
+            if click:
+                headers["Click"] = click  # tapping the alert opens this link
             r = requests.post(f"https://ntfy.sh/{topic}", data=text.encode("utf-8"), timeout=20,
-                              headers={"Title": title.encode("utf-8"), "Priority": priority,
-                                       "Tags": "rotating_light,movie_camera"})
+                              headers=headers)
             r.raise_for_status()
             print(f"ntfy sent ({topic_key})")
             return True
@@ -405,9 +457,16 @@ def phone_call(cfg, text, wait=False):
 
 # ---------------------------------------------------------------- one check
 
-def check_once(cfg, skip_codes=()):
-    """Fetch, alert on newly-open theatres. Returns the state dict, or None if
-    BookMyShow couldn't be read."""
+def show_key(t, s):
+    """One id per show, e.g. 'PRHN-1130-PCXHDRbyBARCO'. No spaces/commas/colons."""
+    scr = re.sub(r"[^A-Za-z0-9]", "", s["screen"])[:24]
+    return f"{t['venue_code']}-{s['time_code']}-{scr}"
+
+
+def check_once(cfg, known=None):
+    """Fetch, alert on NEW shows (and sold-out shows whose seats came back).
+    `known` = {show_key: status} from the laptop heartbeat (cloud only).
+    Returns the state dict, or None if BookMyShow couldn't be read."""
     venue_shows = None
     for url in cfg["target_urls"]:
         try:
@@ -425,36 +484,66 @@ def check_once(cfg, skip_codes=()):
         return None
 
     state = load_state()
+    seen = dict(state.get("shows") or {})  # show_key -> last status
+    if known:
+        seen.update(known)
     rows = ranked_status(cfg, venue_shows)
-    newly_open = []
+    now_seen = {}
+    alerts = []  # (row index, [(show, reason), ...])
     for i, (t, shows, bookable) in enumerate(rows):
-        code = t["venue_code"]
-        is_open = bool(bookable)
         print(f"#{t['rank']} {t['name']}: {short_status(shows, bookable)}")
-        was_open = state["open"].get(code, False) or code in skip_codes
-        if is_open and not was_open:
-            newly_open.append(i)
-        state["open"][code] = is_open
+        new = []
+        for s in shows:
+            k = show_key(t, s)
+            print(f"   {s['time']} [{s['date_code']}] {s['screen']} | {s['format']} | "
+                  f"{STATUS_TEXT.get(s['status'], '?')} | session={s['session_id'] or '?'} "
+                  f"event={s['event_code'] or '?'}")
+            old = seen.get(k)
+            if old is None:
+                new.append((s, "NEW SHOW"))  # sold out too: user wants every new show
+            elif old == "0" and s["status"] in BOOKABLE:
+                new.append((s, "SEATS BACK"))
+            now_seen[k] = s["status"]
+        if new:
+            alerts.append((i, new))
+    # Shows that vanished are forgotten, so they alert again if they come back.
+    state["shows"] = now_seen
+    state["open"] = {t["venue_code"]: bool(b) for t, _, b in rows}
 
-    for i in newly_open:
+    sent = []
+    for i, new in alerts:
         t = rows[i][0]
-        if send_telegram(cfg, theatre_message(cfg, rows, i)):
-            print(f"Telegram sent for #{t['rank']} {t['name']}")
+        msg = theatre_message(cfg, rows, i, new)
+        if send_telegram(cfg, msg):
+            print(f"Telegram sent for #{t['rank']} {t['name']} ({len(new)} show(s))")
         else:
-            # Not delivered: forget it so the next check alerts again.
-            state["open"][t["venue_code"]] = False
             print(f"Telegram FAILED for #{t['rank']} {t['name']}; will retry next check")
-    if newly_open:
-        best = rows[newly_open[0]][0]
+        # ntfy gets its own try either way (it's the reliable alarm).
+        first = new[0][0]
         count = f" {tickets_text(cfg)}" if tickets_text(cfg) else ""
-        title = f"BOOK{count} NOW: #{best['rank']} {best['name']}"
-        send_ntfy(cfg, title,
-                  f"{cfg.get('movie', '')} is open for {pretty_date(cfg['requested_date'])}. "
-                  f"Check Telegram for shows and seats.")
-        # Second phone (ntfy only): full details, since it has no Telegram message.
-        send_ntfy(cfg, title, theatre_message(cfg, rows, newly_open[0]), topic_key="ntfy_topic_2")
-        phone_call(cfg, f"Movie alert! Number {best['rank']}, {best['call_name']}, is open for "
-                        f"December {int(cfg['requested_date'][6:])}. "
+        what = " + ".join(sorted({r for _, r in new}))
+        title = f"BOOK{count} NOW: {what} #{t['rank']} {t['name']}"
+        link = seat_link(cfg, t, first)
+        times = ", ".join(s["time"] for s, _ in new)
+        ok1 = send_ntfy(cfg, title,
+                        f"{cfg.get('movie', '')} {pretty_date(cfg['requested_date'])}: {times}.\n"
+                        f"Tap to open the seat page.\n{link}", click=link)
+        ok2 = send_ntfy(cfg, title, msg, topic_key="ntfy_topic_2", click=link)
+        if not (ok1 or ok2):
+            # Nothing reached anyone: forget these shows so the next check alerts again.
+            for s, _ in new:
+                k = show_key(t, s)
+                if seen.get(k) is None:
+                    now_seen.pop(k, None)
+                else:
+                    now_seen[k] = seen[k]
+        else:
+            sent.append((t, new))
+    if sent:
+        t, new = sent[0]
+        phone_call(cfg, f"Movie alert! Number {t['rank']}, {t['call_name']}, "
+                        + ("has seats again" if new[0][1] == "SEATS BACK" else "has a new show")
+                        + f" on December {int(cfg['requested_date'][6:])} at {new[0][0]['time']}. "
                         + (f"Book {tickets_text(cfg).lower()}. " if tickets_text(cfg) else "")
                         + "Check Telegram now.")
 
@@ -466,14 +555,20 @@ def check_once(cfg, skip_codes=()):
 # ---------------------------------------------------------------- laptop <-> cloud
 
 def parse_heartbeat():
+    """Returns (laptop unix time, {show_key: status} the laptop has already seen)."""
     raw = (os.environ.get(HEARTBEAT_VAR) or "").strip()
     try:
         parts = raw.split()
         ts = int(parts[0])
-        codes = set() if len(parts) < 2 or parts[1] == "-" else set(parts[1].split(","))
-        return ts, codes
     except (ValueError, IndexError):
-        return 0, set()
+        return 0, {}
+    known = {}
+    if len(parts) >= 2 and parts[1] != "-":
+        for tok in parts[1].split(","):
+            if ":" in tok:
+                k, st = tok.rsplit(":", 1)
+                known[k] = st
+    return ts, known
 
 
 def cloud_should_skip(laptop_ts):
@@ -543,8 +638,8 @@ def send_heartbeat(cfg, state):
     if not token or not repo:
         print("Heartbeat skipped: github_token / github_repo not set")
         return
-    open_codes = sorted(c for c, v in state["open"].items() if v)
-    value = f"{int(time.time())} {','.join(open_codes) or '-'}"
+    shows = sorted(f"{k}:{v}" for k, v in (state.get("shows") or {}).items())
+    value = f"{int(time.time())} {','.join(shows) or '-'}"
     headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
                "X-GitHub-Api-Version": "2022-11-28"}
     base = f"https://api.github.com/repos/{repo}/actions/variables"
@@ -561,17 +656,66 @@ def send_heartbeat(cfg, state):
 # ---------------------------------------------------------------- entry points
 
 def report(date):
+    """Print every matching show for DATE (ANY time) with its direct seat link.
+    Use a date that is open now (e.g. today) to test that the links work."""
     cfg = load_config(date_override=date)
+    cfg["earliest_show"] = "0000"
     html = fetch(cfg, cfg["target_urls"][0])
     st = extract_state(html)
     if st is None:
         sys.exit(f"No showtimes data in page ({len(html)} bytes).")
     rows = ranked_status(cfg, shows_by_venue(st, date))
-    print(f"Ranked report for {pretty_date(date)} (English, from {cfg.get('earliest_show')}):")
+    print(f"Ranked report for {pretty_date(date)} (English, all times):")
     for t, shows, bookable in rows:
         print(f"\n#{t['rank']} {t['name']}: {short_status(shows, bookable)}")
         for s in shows:
-            print(f"   {s['time']}  {s['screen']}  [{s['format']}]  {STATUS_TEXT.get(s['status'], '?')}")
+            print(f"   {show_label(s)}  [{s['format']}]")
+            print(f"      session={s['session_id'] or '?'} event={s['event_code'] or '?'}")
+            print(f"      seat page: {seat_link(cfg, t, s)}")
+            print(f"      BMS fields: {', '.join(s['raw_keys'])}")
+
+
+def test_links(days=7):
+    """Look at today and the next days. Stop at the first day that has shows
+    WITH FREE SEATS at your theatres (any time, 2D or 3D) and print their seat
+    links. Sold-out shows are listed too, marked, so you can compare."""
+    cfg = load_config()
+    today = dt.datetime.now(IST).date()
+    for n in range(days):
+        date = (today + dt.timedelta(days=n)).strftime("%Y%m%d")
+        cfg["requested_date"] = date
+        cfg["earliest_show"] = "0000"
+        url = cfg["url_templates"][0].format(date=date)
+        try:
+            html = fetch(cfg, url)
+        except requests.RequestException as exc:
+            print(f"{pretty_date(date)}: could not load page ({type(exc).__name__})")
+            continue
+        st = extract_state(html)
+        if st is None:
+            print(f"{pretty_date(date)}: no showtimes data on page")
+            continue
+        rows = ranked_status(cfg, shows_by_venue(st, date))
+        free = sum(len(b) for _, _, b in rows)
+        if not free:
+            print(f"{pretty_date(date)}: no shows with free seats at your theatres - next day")
+            continue
+        print(f"\n{pretty_date(date)}: {free} show(s) with FREE SEATS. Click a link:\n")
+        for t, shows, bookable in rows:
+            if not shows:
+                continue
+            print(f"#{t['rank']} {t['name']}")
+            for s in shows:
+                tag = "FREE SEATS" if s["status"] in BOOKABLE else "sold out - skip"
+                print(f"   {show_label(s)}  [{s['format']}]  ({tag})")
+                if s["status"] in BOOKABLE:
+                    print(f"      seat page: {seat_link(cfg, t, s)}")
+                    if not s["session_id"]:
+                        print("      (no session id from BMS - link is only the theatre page)")
+            print()
+        print("Good link = opens the seat map for that exact show (it may ask how many seats).")
+        return
+    print(f"\nNo show with free seats in the next {days} days at your 5 theatres.")
 
 
 def test_call():
@@ -593,12 +737,15 @@ def main():
     if "--report" in sys.argv:
         report(sys.argv[sys.argv.index("--report") + 1])
         return 0
+    if "--test-links" in sys.argv:
+        test_links()
+        return 0
     if "--test-call" in sys.argv:
         test_call()
         return 0
 
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        laptop_ts, laptop_codes = parse_heartbeat()
+        laptop_ts, laptop_known = parse_heartbeat()
         try:
             laptop_watch(laptop_ts)  # every minute, independent of the paid check
         except Exception as exc:
@@ -606,7 +753,7 @@ def main():
         if cloud_should_skip(laptop_ts):
             return 0
         cfg = load_config()
-        state = check_once(cfg, skip_codes=laptop_codes)
+        state = check_once(cfg, known=laptop_known)
         if state is not None:
             state["cloud_checked_at"] = int(time.time())
             save_json(STATE_PATH, state)
