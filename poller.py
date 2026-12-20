@@ -16,7 +16,7 @@ BookMyShow embeds all showtimes as JSON in the page (window.__INITIAL_STATE__):
 
 Modes:
   python poller.py                 one check (laptop or GitHub Actions)
-  python poller.py --loop          laptop: check every 3 min forever (log file)
+  python poller.py --loop          laptop: check every 1 min forever (log file)
   python poller.py --report DATE   print the ranked table for DATE, send nothing
   python poller.py --test-call     send a test Telegram message + test call
 """
@@ -432,10 +432,14 @@ def _call_worker(user, text):
         sys.stdout.flush()
         if re.search(r"not authori[sz]ed|wrong format", body, re.I):
             return  # retrying won't help; fix config/authorization
-        if not re.search(r"flood|too many|busy|request failed|skip", body, re.I):
-            return  # call went through
+        # "Result: ..." = the call was made, rejected, missed or queued. Done: ONE call
+        # per alert. (Every reply contains "Checking if line is busy", so don't match "busy".)
+        if re.search(r"Result:", body) and not re.search(r"Error:", body):
+            return
+        if not re.search(r"Error:|flood|too many|request failed", body, re.I):
+            return  # no clear failure: assume it went through
         if attempt < CALL_ATTEMPTS:
-            print(f"CallMeBot is busy; retrying the call in {CALL_RETRY_SECONDS // 60} min.")
+            print(f"CallMeBot failed; retrying the call in {CALL_RETRY_SECONDS // 60} min.")
             sys.stdout.flush()
             time.sleep(CALL_RETRY_SECONDS)
     print("Gave up calling after several tries - rely on the Telegram message.")
@@ -760,7 +764,7 @@ def main():
         return 0
 
     loop = "--loop" in sys.argv
-    interval = int(os.environ.get("CHECK_EVERY_SECONDS", 180))
+    interval = int(os.environ.get("CHECK_EVERY_SECONDS", 60))
     if loop:
         # Only one copy may run: a second double-click on start_bot.bat just exits.
         import socket
@@ -778,6 +782,7 @@ def main():
         log = open(ROOT / "local_log.txt", "a", encoding="utf-8", buffering=1)
         sys.stdout = sys.stderr = log
     while True:
+        started = time.time()
         print(time.strftime("--- %d %b %H:%M:%S ---"))
         try:
             cfg = load_config()
@@ -791,7 +796,8 @@ def main():
         sys.stdout.flush()
         if not loop:
             return 0
-        time.sleep(interval)
+        # 1 min from START of one check to start of the next (check time included).
+        time.sleep(max(5, interval - (time.time() - started)))
 
 
 if __name__ == "__main__":
