@@ -327,6 +327,19 @@ def show_label(s):
     return f"{s['time']}  {s['screen']}{three_d}  - {STATUS_TEXT.get(s['status'], '?')}"
 
 
+def seat_lines(t):
+    """Seat rules, laid out to read at one glance."""
+    best, ok = t.get("best"), t.get("ok")
+    if not (best and ok):
+        return [f"Check these seats: {t.get('seats', '')}"]
+    return [
+        "SEATS:",
+        f"1st choice  -> Rows {best['rows']}  |  Seats {best['seats']}",
+        f"If not free -> Rows {ok['rows']}  |  Seats {ok['seats']}",
+        "Nothing free in these? DON'T BOOK.",
+    ]
+
+
 def theatre_message(cfg, rows, idx, new=()):
     """new = [(show, reason), ...]; reason is 'NEW SHOW' or 'SEATS BACK'."""
     t, shows, bookable = rows[idx]
@@ -354,7 +367,7 @@ def theatre_message(cfg, rows, idx, new=()):
         for s in others:
             lines.append(f"- {show_label(s)}")
         lines.append("")
-    lines += [f"Check these seats: {t['seats']}", ""]
+    lines += seat_lines(t) + [""]
     higher = rows[:idx]
     if higher:
         lines.append("Higher-ranked theatres:")
@@ -589,14 +602,14 @@ def cloud_should_skip(laptop_ts):
 
 
 _single_instance_lock = None
-LAPTOP_DOWN_AFTER_SECONDS = int(os.environ.get("LAPTOP_DOWN_AFTER_SECONDS", 10 * 60))
-LAPTOP_REMIND_EVERY_SECONDS = int(os.environ.get("LAPTOP_REMIND_EVERY_SECONDS", 3 * 60))
-LAPTOP_BACK_WITHIN_SECONDS = 5 * 60
+LAPTOP_DOWN_AFTER_SECONDS = int(os.environ.get("LAPTOP_DOWN_AFTER_SECONDS", 90))
+LAPTOP_REMIND_EVERY_SECONDS = int(os.environ.get("LAPTOP_REMIND_EVERY_SECONDS", 50))  # runs come ~1 min apart
+LAPTOP_BACK_WITHIN_SECONDS = LAPTOP_DOWN_AFTER_SECONDS
 
 
 def laptop_watch(laptop_ts):
     """Cloud only, runs every minute: ntfy the SECOND phone (only) when the
-    laptop has been quiet for 10 min, remind every 3 min while it stays quiet,
+    laptop missed its 1-min check (quiet 90 s), remind every 1 min while it stays quiet,
     and say when it's working again."""
     if not laptop_ts:
         return  # laptop never checked in yet; nothing to compare against
@@ -629,7 +642,7 @@ def laptop_watch(laptop_ts):
                  "1) Check the laptop's Wi-Fi / internet is ON (most common cause).\n"
                  "2) Check the laptop is on, awake and plugged in.\n"
                  "3) If both are fine: double-click C:\\movie-alert\\start_bot.bat (once).\n"
-                 "Reminders come every 3 min until it works; you'll get 'working again' when fixed.",
+                 "Reminders come every 1 min until it works; you'll get 'working again' when fixed.",
                  topic_key="ntfy_topic_2", priority="4"):
         state["laptop_warned_at"] = now
         state["laptop_warn_count"] = n
