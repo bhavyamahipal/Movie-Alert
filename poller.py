@@ -62,16 +62,41 @@ DEFAULT_HEADERS = {
 
 # ---------------------------------------------------------------- config/state
 
-def load_json(path, default=None):
-    if not path.exists():
-        return default
+def _read_json(path):
     with open(path, "r", encoding="utf-8") as fh:
         return json.load(fh)
 
 
+def load_json(path, default=None):
+    """Read JSON. If the file is damaged (e.g. laptop lost power while saving),
+    use the .bak copy, else `default` - never crash the bot over a bad file."""
+    bak = path.with_name(path.name + ".bak")
+    if path.exists():
+        try:
+            return _read_json(path)
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
+            print(f"WARNING: {path.name} is damaged ({type(exc).__name__}); trying backup")
+    if bak.exists():
+        try:
+            data = _read_json(bak)
+            print(f"Using backup {bak.name}")
+            return data
+        except (ValueError, UnicodeDecodeError, OSError):
+            print(f"WARNING: {bak.name} is damaged too; starting fresh")
+    return default
+
+
 def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
+    """Save safely: write a temp file, flush it to disk, then swap it in. A power
+    cut can no longer leave a half-written file. Also keeps a .bak copy."""
+    text = json.dumps(data, indent=2)
+    for target in (path, path.with_name(path.name + ".bak")):
+        tmp = target.with_name(target.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
 
 
 def fetch_repo_config(repo):
@@ -642,6 +667,8 @@ def laptop_watch(laptop_ts):
                  "1) Check the laptop's Wi-Fi / internet is ON (most common cause).\n"
                  "2) Check the laptop is on, awake and plugged in.\n"
                  "3) If both are fine: double-click C:\\movie-alert\\start_bot.bat (once).\n"
+                 "4) If NONE of these work: open Claude, go to the chat "
+                 "\"Movie Alert Bot Fixes\" and type: Fix the bot\n"
                  "Reminders come every 1 min until it works; you'll get 'working again' when fixed.",
                  topic_key="ntfy_topic_2", priority="4"):
         state["laptop_warned_at"] = now
